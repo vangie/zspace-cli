@@ -81,6 +81,9 @@ func Run(args []string) int {
 	envFlag := fs.String("env", "", "")
 	network := fs.String("network", "", "")
 	restart := fs.String("restart", "", "")
+	nasIP := fs.String("nas-ip", "", "")
+	follow := fs.Bool("follow", false, "")
+	tail := fs.String("tail", "", "")
 	rest, err := parseInterspersed(fs, args[1:])
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
@@ -107,6 +110,7 @@ func Run(args []string) int {
 		proxyUser: *proxyUser, proxyPassword: *proxyPassword,
 		publish: splitList(*publish), volumes: splitList(*volume), env: splitList(*envFlag),
 		network: *network, restart: *restart,
+		nasIP: *nasIP, follow: *follow, tail: *tail,
 	})
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
@@ -144,9 +148,11 @@ type opts struct {
 	page, limit, startAt, pickType          int
 	httpProxy, httpsProxy                   string
 	proxyOff                                bool
-	proxyUser, proxyPassword                string
-	publish, volumes, env                   []string
-	network, restart                        string
+	proxyUser, proxyPassword string
+	publish, volumes, env    []string
+	network, restart         string
+	nasIP, tail              string
+	follow                   bool
 }
 
 func dispatch(ctx context.Context, cmd string, args []string, o opts) (any, int, error) {
@@ -330,6 +336,8 @@ func dispatch(ctx context.Context, cmd string, args []string, o opts) (any, int,
 		return cmdDDNS(ctx, c, args, o)
 	case "docker":
 		return cmdDocker(ctx, c, args, o)
+	case "docker-proxy":
+		return cmdDockerProxy(ctx, c, args, o)
 	default:
 		return nil, 2, fmt.Errorf("未知命令 %s，运行 zspace help 查看用法", cmd)
 	}
@@ -436,7 +444,8 @@ func knownCommand(cmd string) bool {
 	switch cmd {
 	case "ls", "info", "glob", "find", "rename", "mkdir", "mv", "cp", "rm",
 		"up", "down", "tree", "pools", "disks", "usage", "hardware", "smart",
-		"recycle", "cloud", "download", "photo", "video", "music", "ddns", "docker":
+		"recycle", "cloud", "download", "photo", "video", "music", "ddns", "docker",
+		"docker-proxy":
 		return true
 	default:
 		return false
@@ -468,6 +477,10 @@ func gateBeforeConnect(cmd string, args []string, o opts) error {
 	case "docker":
 		if len(args) > 0 && (args[0] == "pull" || args[0] == "load" || args[0] == "create" || args[0] == "op" || args[0] == "rmi" || args[0] == "proxy-set" || args[0] == "compose-create" || args[0] == "compose") {
 			return confirm(o, "docker "+args[0])
+		}
+	case "docker-proxy":
+		if len(args) > 0 && (args[0] == "setup" || args[0] == "teardown") {
+			return confirm(o, "docker-proxy "+args[0])
 		}
 	case "recycle":
 		if len(args) > 0 && (args[0] == "empty" || args[0] == "restore" || args[0] == "config-set") {

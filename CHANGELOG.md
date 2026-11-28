@@ -4,6 +4,24 @@
 
 版本号遵循语义化版本。`0.1.x` 仍可能调整命令参数。
 
+## [0.1.4] - 2026-11-28
+
+### 新增
+
+- `zspace docker-proxy` — Docker TCP 代理管理（独立于 `zspace docker`，不与标准 Docker 命令冲突）：
+  - `zspace docker-proxy setup --yes` — 在 NAS 上启动 `nas-docker-proxy` 容器（2 MB scratch 镜像），绑定 host 网络 12376 端口，启动后自动验证端口可达再返回
+  - `zspace docker-proxy teardown --yes` — 停止并删除代理容器
+  - `zspace docker-proxy status` — 查看代理容器状态和端口可达性
+- `zspace docker logs <容器> [--tail N]` — 读取容器日志，走 `/zdocker/container_logs`，代理可达时自动升级为标准 `docker logs`
+- `zspace docker inspect <容器>` — 完整容器 inspect，走 `/zdocker/container_info`
+- `zspace docker exec / cp / run / commit / tag / build / stats / top / rename / restart / stop / start / rm` — 代理可达时全部透传给本地 `docker` CLI（`DOCKER_HOST` 自动注入），不可达时 restart/stop/start/rm 自动降级到 zdocker，其余给出明确提示
+
+### 改进
+
+- TCP 代理地址优先级：`--nas-ip` 参数 → `ZS_NAS_IP` 环境变量 → 默认 `192.168.0.72`
+- `docker-proxy setup` 启动后等待端口真正可达（最多 10 秒），不再立即返回导致下一条命令失败
+- 代理探测超时从 1 秒提高到 2 秒，减少慢速局域网的误判
+
 ## [0.1.3] - 2026-10-22
 
 ### 修复

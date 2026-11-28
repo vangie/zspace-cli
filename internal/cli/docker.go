@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"strings"
 	"time"
 
@@ -14,10 +15,83 @@ import (
 
 func cmdDocker(ctx context.Context, c *api.Client, args []string, o opts) (any, int, error) {
 	if len(args) == 0 {
-		return nil, 2, errors.New("用法：zspace docker <info|ps|images|networks|projects|proxy|proxy-set|pull|load|create|op|rmi|compose|compose-create>")
+		return nil, 2, errors.New("用法：zspace docker <info|ps|images|networks|projects|proxy|proxy-set|pull|load|create|op|rmi|compose|compose-create|logs|inspect|cp|exec|run|commit|tag|build|stats|top|rename|restart|stop|start|rm>\n提示：代理管理用 zspace docker-proxy setup / teardown / status")
 	}
 	sub := args[0]
 	args = args[1:]
+
+	nasIP := api.NASIPFrom(o.nasIP)
+	proxyReachable := api.ProxyReachable(nasIP)
+
+	// 透传给本地 docker CLI 的命令集——标准 docker 命令。
+	// 覆盖 zdocker 已有的命令（ps/images/logs/exec 等）：代理可达时一律走透传，更完整。
+	tcpCommands := map[string]bool{
+		"ps": true, "images": true, "exec": true, "logs": true, "inspect": true,
+		"cp": true, "run": true, "commit": true, "tag": true, "build": true,
+		"stats": true, "top": true, "rename": true,
+		"restart": true, "stop": true, "start": true, "rm": true,
+	}
+
+	if proxyReachable && tcpCommands[sub] {
+		dockerHost := "tcp://" + nasIP + ":" + api.ProxyHostPort
+		cmdArgs := append([]string{sub}, args...)
+		cmd := exec.CommandContext(ctx, "docker", cmdArgs...)
+		cmd.Env = append(os.Environ(), "DOCKER_HOST="+dockerHost)
+		cmd.Stdin = os.Stdin
+		cmd.Stdout = os.Stdout
+		cmd.Stderr = os.Stderr
+		if err := cmd.Run(); err != nil {
+			if exitErr, ok := err.(*exec.ExitError); ok {
+				return nil, exitErr.ExitCode(), nil
+			}
+			return nil, 1, err
+		}
+		return nil, 0, nil
+	}
+
+	// 代理不可达：TCP 命令给出提示，zdocker 命令继续走私有 API。
+	if !proxyReachable && tcpCommands[sub] {
+		// op 别名：用 zdocker 回退
+		zdockerOp := map[string]string{
+			"restart": "restart", "stop": "stop", "start": "start", "rm": "remove",
+		}
+		if action, ok := zdockerOp[sub]; ok {
+			if len(args) < 1 {
+				return nil, 2, fmt.Errorf("用法：zspace docker %s <容器> --yes", sub)
+			}
+			if err := confirm(o, action+" 容器 "+args[0]); err != nil {
+				return nil, 2, err
+			}
+			if err := c.ContainerOp(ctx, args[0], action); err != nil {
+				return nil, 1, err
+			}
+			return map[string]any{"container": args[0], "action": action, "ok": true}, 0, nil
+		}
+		// logs 回退到 zdocker
+		if sub == "logs" {
+			if len(args) < 1 {
+				return nil, 2, errors.New("用法：zspace docker logs <容器> [--tail N]")
+			}
+			tail := o.tail
+			if tail == "" {
+				tail = "100"
+			}
+			if err := c.ContainerLogs(ctx, args[0], tail, os.Stdout); err != nil {
+				return nil, 1, err
+			}
+			return nil, 0, nil
+		}
+		// inspect 回退到 zdocker
+		if sub == "inspect" {
+			if len(args) < 1 {
+				return nil, 2, errors.New("用法：zspace docker inspect <容器>")
+			}
+			return call(c.ContainerInspect(ctx, args[0]))
+		}
+		// 其余 TCP 命令（cp/exec/run/build...）无法回退
+		return nil, 1, fmt.Errorf("docker %s 需要 TCP 代理，请先运行：zspace docker setup --yes", sub)
+	}
+
 	switch sub {
 	case "info":
 		status, err := c.SystemStatus(ctx)
@@ -168,8 +242,87 @@ func cmdDocker(ctx context.Context, c *api.Client, args []string, o opts) (any, 
 			return nil, 1, err
 		}
 		return map[string]any{"project_id": args[1], "action": args[0], "ok": true}, 0, nil
+
+	case "setup":
+		return nil, 2, errors.New("代理管理已移至独立命令：zspace docker-proxy setup --yes")
+
+	case "teardown":
+		return nil, 2, errors.New("代理管理已移至独立命令：zspace docker-proxy teardown --yes")
+
 	default:
 		return nil, 2, fmt.Errorf("未知子命令 docker %s", sub)
+	}
+}
+
+// cmdDockerProxy 管理 NAS 上的 Docker TCP 代理容器（与标准 docker 命令空间隔离）。
+func cmdDockerProxy(ctx context.Context, c *api.Client, args []string, o opts) (any, int, error) {
+	nasIP := api.NASIPFrom(o.nasIP)
+	if len(args) == 0 {
+		return nil, 2, errors.New("用法：zspace docker-proxy <setup|teardown|status> [--nas-ip IP]")
+	}
+	sub := args[0]
+	switch sub {
+	case "setup":
+		if err := confirm(o, "在 NAS 上启动 Docker TCP 代理容器"); err != nil {
+			return nil, 2, err
+		}
+		already, err := c.SetupProxy(ctx, nasIP)
+		if err != nil {
+			return nil, 1, err
+		}
+		tcpHost := api.DockerTCPHost(nasIP)
+		if already {
+			fmt.Fprintf(os.Stderr, "✓ docker-proxy 已在运行，端口可达\n")
+		} else {
+			fmt.Fprintf(os.Stderr, "✓ docker-proxy 已启动，端口可达\n")
+		}
+		fmt.Printf("export DOCKER_HOST=%s\n", tcpHost)
+		return map[string]any{
+			"docker_host":     tcpHost,
+			"already_running": already,
+			"tip":             "运行上面的 export，之后 docker exec / logs / cp 等全部可用",
+		}, 0, nil
+
+	case "teardown":
+		if err := confirm(o, "停止并删除 docker-proxy 容器"); err != nil {
+			return nil, 2, err
+		}
+		found, err := c.TeardownProxy(ctx)
+		if err != nil {
+			return nil, 1, err
+		}
+		if !found {
+			fmt.Fprintln(os.Stderr, "docker-proxy 容器不存在，无需清理")
+		} else {
+			fmt.Fprintln(os.Stderr, "✓ docker-proxy 已停止并删除")
+		}
+		return map[string]any{"found": found, "removed": found}, 0, nil
+
+	case "status":
+		reachable := api.ProxyReachable(nasIP)
+		tcpHost := api.DockerTCPHost(nasIP)
+		// 检查容器是否存在
+		containers, err := c.Containers(ctx)
+		containerState := "not found"
+		if err == nil {
+			for _, ct := range containers {
+				names, _ := ct["Names"].([]any)
+				for _, n := range names {
+					if fmt.Sprint(n) == "/"+api.ProxyContainerName {
+						containerState = fmt.Sprint(ct["State"])
+					}
+				}
+			}
+		}
+		return map[string]any{
+			"container":   containerState,
+			"port":        api.DockerTCPAddr(nasIP),
+			"reachable":   reachable,
+			"docker_host": tcpHost,
+		}, 0, nil
+
+	default:
+		return nil, 2, fmt.Errorf("未知子命令 docker-proxy %s，可选：setup, teardown, status", sub)
 	}
 }
 

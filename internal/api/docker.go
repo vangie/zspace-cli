@@ -4,6 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
+	"net"
+	"os"
 	"strings"
 	"time"
 )
@@ -507,4 +510,182 @@ func (c *Client) dockerGetMap(ctx context.Context, endpoint string, query map[st
 		return nil, err
 	}
 	return data, nil
+}
+
+// ── Docker TCP proxy (setup / teardown / exec / logs) ────────────────────────
+
+const (
+	ProxyContainerName = "nas-docker-proxy"
+	ProxyImage         = "dockersock:latest"
+	ProxyHostPort      = "12376"
+	ProxyContainerPort = "12376"
+	DockerSocketPath   = "/var/run/docker.sock"
+	DefaultNASIP       = "192.168.0.72"
+)
+
+// NASIPFrom 按优先级返回 NAS LAN IP：
+//  1. 显式传入的 nasIP 参数（非空）
+//  2. ZS_NAS_IP 环境变量
+//  3. 默认值 192.168.0.72
+func NASIPFrom(nasIP string) string {
+	if nasIP != "" {
+		return nasIP
+	}
+	if v := os.Getenv("ZS_NAS_IP"); v != "" {
+		return v
+	}
+	return DefaultNASIP
+}
+
+// DockerTCPAddr 返回 TCP 代理地址，形如 "192.168.0.72:12376"。
+func DockerTCPAddr(nasIP string) string {
+	return NASIPFrom(nasIP) + ":" + ProxyHostPort
+}
+
+// DockerTCPHost 返回 DOCKER_HOST 格式的地址，形如 "tcp://192.168.0.72:12376"。
+func DockerTCPHost(nasIP string) string {
+	return "tcp://" + DockerTCPAddr(nasIP)
+}
+
+// SetupProxy 确保 nas-docker-proxy 容器在运行并监听 TCP 端口。
+// 返回 (已存在且端口通, error)。
+func (c *Client) SetupProxy(ctx context.Context, nasIP string) (alreadyRunning bool, err error) {
+	ip := NASIPFrom(nasIP)
+	containers, err := c.Containers(ctx)
+	if err != nil {
+		return false, err
+	}
+	for _, ct := range containers {
+		names, _ := ct["Names"].([]any)
+		for _, n := range names {
+			if fmt.Sprint(n) == "/"+ProxyContainerName {
+				state := fmt.Sprint(ct["State"])
+				if state == "running" && ProxyReachable(ip) {
+					return true, nil
+				}
+				// 存在但端口不通（可能刚启动），先删掉重建
+				_ = c.ContainerOp(ctx, fmt.Sprint(ct["Id"]), "force_stop")
+				_ = c.ContainerOp(ctx, fmt.Sprint(ct["Id"]), "force_remove")
+			}
+		}
+	}
+
+	body := map[string]any{}
+	if err := ApplyContainerSpec(body, ContainerSpec{
+		Volumes: []string{DockerSocketPath + ":" + DockerSocketPath},
+		Network: "host",
+		Restart: "always",
+	}); err != nil {
+		return false, err
+	}
+
+	if _, err := c.CreateContainer(ctx, ProxyContainerName, ProxyImage, body); err != nil {
+		return false, fmt.Errorf("创建 %s 容器失败：%w\n提示：先运行 zspace docker load-proxy 加载代理镜像", ProxyContainerName, err)
+	}
+	if err := c.ContainerOp(ctx, ProxyContainerName, "start"); err != nil {
+		return false, fmt.Errorf("启动 %s 容器失败：%w", ProxyContainerName, err)
+	}
+
+	// 等端口真正可达，最多 10 秒
+	if !WaitProxyReady(ip, 10*time.Second) {
+		return false, fmt.Errorf("代理容器已启动，但 %s 端口在 10 秒内未响应；稍后重试或检查容器日志", DockerTCPAddr(ip))
+	}
+	return false, nil
+}
+
+// TeardownProxy 停止并删除 docker-proxy 容器。
+func (c *Client) TeardownProxy(ctx context.Context) (found bool, err error) {
+	containers, err := c.Containers(ctx)
+	if err != nil {
+		return false, err
+	}
+	for _, ct := range containers {
+		names, _ := ct["Names"].([]any)
+		for _, n := range names {
+			if fmt.Sprint(n) == "/"+ProxyContainerName {
+				id := fmt.Sprint(ct["Id"])
+				_ = c.ContainerOp(ctx, id, "force_stop")
+				if err := c.ContainerOp(ctx, id, "force_remove"); err != nil {
+					return true, fmt.Errorf("删除 docker-proxy 容器失败：%w", err)
+				}
+				return true, nil
+			}
+		}
+	}
+	return false, nil
+}
+
+// ProxyReachable 探测 TCP 代理是否可达，超时 2 秒。
+func ProxyReachable(nasIP string) bool {
+	conn, err := net.DialTimeout("tcp", DockerTCPAddr(nasIP), 2*time.Second)
+	if err != nil {
+		return false
+	}
+	conn.Close()
+	return true
+}
+
+// WaitProxyReady 等待 TCP 代理可达，最多等 maxWait。
+// 每隔 500ms 探测一次，代理启动后立即返回 true。
+func WaitProxyReady(nasIP string, maxWait time.Duration) bool {
+	deadline := time.Now().Add(maxWait)
+	for time.Now().Before(deadline) {
+		if ProxyReachable(nasIP) {
+			return true
+		}
+		time.Sleep(500 * time.Millisecond)
+	}
+	return false
+}
+
+// ContainerLogs 从 /zdocker/container_logs 获取容器日志，写到 w。
+// 返回的是 Docker multiplexed stream 格式（8 字节 header + payload）。
+func (c *Client) ContainerLogs(ctx context.Context, containerID string, tail string, w io.Writer) error {
+	query := map[string]string{
+		"container_id": containerID,
+	}
+	if tail != "" {
+		query["tail"] = tail
+	}
+	env, err := c.Get(ctx, "/zdocker/container_logs", query)
+	if err != nil {
+		return err
+	}
+	// data 是 Docker multiplexed stream，解码后写到 w
+	return decodeMuxStream(env.Data, w)
+}
+
+// ContainerInspect 返回单个容器的完整 inspect 信息。
+func (c *Client) ContainerInspect(ctx context.Context, containerID string) (map[string]any, error) {
+	return c.dockerGetMap(ctx, "/zdocker/container_info", map[string]string{"container_id": containerID})
+}
+
+// decodeMuxStream 解码 Docker multiplexed stream（stdout/stderr 混合）。
+// 格式：[stream_type(1)] [0 0 0(3)] [size(4 big-endian)] [payload(size)]
+func decodeMuxStream(data json.RawMessage, w io.Writer) error {
+	// data 可能是带引号的 JSON 字符串（base64 或 raw bytes 编码为字符串）
+	// 或者直接是二进制作为 JSON string
+	var s string
+	if err := json.Unmarshal(data, &s); err != nil {
+		// 不是 JSON 字符串，直接写
+		_, err = w.Write(data)
+		return err
+	}
+	b := []byte(s)
+	for len(b) >= 8 {
+		size := int(b[4])<<24 | int(b[5])<<16 | int(b[6])<<8 | int(b[7])
+		if len(b) < 8+size {
+			break
+		}
+		if _, err := w.Write(b[8 : 8+size]); err != nil {
+			return err
+		}
+		b = b[8+size:]
+	}
+	if len(b) > 0 && len(b) < 8 {
+		// 残余非 mux 格式数据，直接写
+		_, err := w.Write(b)
+		return err
+	}
+	return nil
 }
