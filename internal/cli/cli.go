@@ -76,9 +76,12 @@ func Run(args []string) int {
 	proxyOff := fs.Bool("off", false, "")
 	proxyUser := fs.String("proxy-user", "", "")
 	proxyPassword := fs.String("proxy-password", "", "")
-	publish := fs.String("publish", "", "")
-	volume := fs.String("volume", "", "")
-	envFlag := fs.String("env", "", "")
+	publish := new(listFlag)
+	fs.Var(publish, "publish", "")
+	volume := new(listFlag)
+	fs.Var(volume, "volume", "")
+	envFlag := new(listFlag)
+	fs.Var(envFlag, "env", "")
 	network := fs.String("network", "", "")
 	restart := fs.String("restart", "", "")
 	nasIP := fs.String("nas-ip", "", "")
@@ -108,7 +111,7 @@ func Run(args []string) int {
 		mode: *mode, status: *status, kind: *kind, parentID: *parentID,
 		httpProxy: *httpProxy, httpsProxy: *httpsProxy, proxyOff: *proxyOff,
 		proxyUser: *proxyUser, proxyPassword: *proxyPassword,
-		publish: splitList(*publish), volumes: splitList(*volume), env: splitList(*envFlag),
+		publish: publish.list(), volumes: volume.list(), env: envFlag.list(),
 		network: *network, restart: *restart,
 		nasIP: *nasIP, follow: *follow, tail: *tail,
 	})
@@ -148,11 +151,11 @@ type opts struct {
 	page, limit, startAt, pickType          int
 	httpProxy, httpsProxy                   string
 	proxyOff                                bool
-	proxyUser, proxyPassword string
-	publish, volumes, env    []string
-	network, restart         string
-	nasIP, tail              string
-	follow                   bool
+	proxyUser, proxyPassword                string
+	publish, volumes, env                   []string
+	network, restart                        string
+	nasIP, tail                             string
+	follow                                  bool
 }
 
 func dispatch(ctx context.Context, cmd string, args []string, o opts) (any, int, error) {
@@ -942,8 +945,8 @@ Docker（极空间私有 /zdocker 接口，不是 Docker Engine API）
   docker pull <镜像>
   docker load <NAS上的tar> --yes    对应网页的导入镜像
   docker create <镜像> <名字> --yes
-                                  --publish 宿主机:容器，可逗号分隔
-                                  --volume 宿主机路径:容器路径[:ro]
+                                  --publish 宿主机:容器，可重复
+                                  --volume 宿主机路径:容器路径[:ro]，可重复
                                   --env NAME=VALUE --network bridge
                                   --restart no|always|unless-stopped|on-failure
   docker op <action> <容器ID> --yes

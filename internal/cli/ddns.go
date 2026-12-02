@@ -114,3 +114,16 @@ func splitList(s string) []string {
 	}
 	return out
 }
+
+// listFlag collects every occurrence of a repeatable flag, like docker's -v, -e and -p.
+// Values are kept exactly as given and are not split on commas, matching upstream docker.
+type listFlag []string
+
+func (l *listFlag) String() string { return strings.Join(*l, " ") }
+func (l *listFlag) Set(v string) error {
+	if v != "" {
+		*l = append(*l, v)
+	}
+	return nil
+}
+func (l *listFlag) list() []string { return []string(*l) }

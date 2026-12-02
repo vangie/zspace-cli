@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/http"
 	"os"
 	"strings"
 	"time"
@@ -615,14 +616,23 @@ func (c *Client) TeardownProxy(ctx context.Context) (found bool, err error) {
 	return false, nil
 }
 
-// ProxyReachable 探测 TCP 代理是否可达，超时 2 秒。
+// ProxyReachable 用真实的 HTTP /_ping 探测 TCP 代理，必须返回 OK 才算可达。
+// 只做 TCP 连接不够：Surge 这类透明代理会接受任意连接，连接成功但后端并不存在。
 func ProxyReachable(nasIP string) bool {
-	conn, err := net.DialTimeout("tcp", DockerTCPAddr(nasIP), 2*time.Second)
+	client := &http.Client{
+		Timeout: 2 * time.Second,
+		Transport: &http.Transport{
+			Proxy:       nil,
+			DialContext: (&net.Dialer{Timeout: 2 * time.Second}).DialContext,
+		},
+	}
+	resp, err := client.Get("http://" + DockerTCPAddr(nasIP) + "/_ping")
 	if err != nil {
 		return false
 	}
-	conn.Close()
-	return true
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 16))
+	return resp.StatusCode == 200 && strings.TrimSpace(string(body)) == "OK"
 }
 
 // WaitProxyReady 等待 TCP 代理可达，最多等 maxWait。
@@ -688,4 +698,26 @@ func decodeMuxStream(data json.RawMessage, w io.Writer) error {
 		return err
 	}
 	return nil
+}
+
+// HostPath 把文件接口路径换成 Docker 引擎看到的宿主机路径：
+// /sata1/my/data/x 换成 /tmp/zfsv3/sata1/<账号编号>/data/x。
+// 已经是宿主机路径、或不是 /<存储池>/my/... 形式的路径，原样返回。
+func (c *Client) HostPath(p string) string {
+	return HostPathFor(c.Creds.MountHome, p)
+}
+
+func HostPathFor(home, p string) string {
+	if home == "" || !strings.HasPrefix(p, "/") || strings.HasPrefix(p, "/tmp/zfsv3/") {
+		return p
+	}
+	parts := strings.SplitN(strings.TrimPrefix(p, "/"), "/", 3)
+	if len(parts) < 2 || parts[1] != "my" {
+		return p
+	}
+	rest := ""
+	if len(parts) == 3 {
+		rest = "/" + parts[2]
+	}
+	return "/tmp/zfsv3/" + parts[0] + "/" + home + rest
 }

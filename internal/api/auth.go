@@ -12,6 +12,7 @@ import (
 // Credentials 是桌面客户端 vuex.json 里的登录态。
 // Token 只留在内存里，命令和 MCP 都不会把它写进输出。
 type Credentials struct {
+	MountHome  string
 	Token      string
 	NasID      string
 	DeviceID   string
@@ -90,8 +91,9 @@ func LoadCredentials(configDir string) (Credentials, error) {
 	var root struct {
 		State struct {
 			User struct {
-				Token    string `json:"token"`
-				Username string `json:"username"`
+				Token     string `json:"token"`
+				Username  string `json:"username"`
+				MountHome string `json:"mountHomeDir"`
 			} `json:"user"`
 			Nas struct {
 				NasID string `json:"nasId"`
@@ -111,6 +113,7 @@ func LoadCredentials(configDir string) (Credentials, error) {
 		NasID:      root.State.Nas.NasID,
 		DeviceID:   root.State.App.DeviceID,
 		Username:   root.State.User.Username,
+		MountHome:  root.State.User.MountHome,
 		Device:     root.State.App.Device,
 		AppVersion: root.State.App.Version,
 	}

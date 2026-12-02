@@ -176,10 +176,11 @@ func cmdDocker(ctx context.Context, c *api.Client, args []string, o opts) (any, 
 		if err := confirm(o, "导入镜像 "+args[0]); err != nil {
 			return nil, 2, err
 		}
-		if err := c.ImportImage(ctx, args[0]); err != nil {
+		file := c.HostPath(args[0])
+		if err := c.ImportImage(ctx, file); err != nil {
 			return nil, 1, err
 		}
-		return map[string]any{"image_file": args[0], "imported": true}, 0, nil
+		return map[string]any{"image_file": file, "imported": true}, 0, nil
 	case "create":
 		if len(args) < 2 {
 			return nil, 2, errors.New("用法：zspace docker create <镜像> <名字> --yes [--publish 宿主机:容器] [--volume 宿主机:容器[:ro]] [--env NAME=VALUE] [--network bridge] [--restart no|always|unless-stopped|on-failure]")
@@ -189,7 +190,7 @@ func cmdDocker(ctx context.Context, c *api.Client, args []string, o opts) (any, 
 		}
 		body := map[string]any{}
 		if err := api.ApplyContainerSpec(body, api.ContainerSpec{
-			Publish: o.publish, Volumes: o.volumes, Env: o.env,
+			Publish: o.publish, Volumes: hostVolumes(c, o.volumes), Env: o.env,
 			Network: o.network, Restart: o.restart,
 		}); err != nil {
 			return nil, 2, err
@@ -370,3 +371,15 @@ func splitProxy(raw string) (host, port string, err error) {
 
 // 让 json.RawMessage 在人工输出时也能被编码。printHuman 对 docker 走 printJSON。
 var _ = json.Marshal
+
+// hostVolumes 把 --volume 里的宿主机部分从文件接口路径换成宿主机路径。
+func hostVolumes(c *api.Client, vols []string) []string {
+	out := make([]string, 0, len(vols))
+	for _, v := range vols {
+		if i := strings.Index(v, ":"); i > 0 {
+			v = c.HostPath(v[:i]) + v[i:]
+		}
+		out = append(out, v)
+	}
+	return out
+}
